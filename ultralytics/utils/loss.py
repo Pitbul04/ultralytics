@@ -412,6 +412,52 @@ class BCELoss(nn.BCEWithLogitsLoss):
         return super().forward(pred_scores, gt_scores)
 
 
+def apply_cls_label_smoothing(
+    target_scores: torch.Tensor,
+    fg_mask: torch.Tensor,
+    alpha: float,
+    mode: str = "uniform",
+    num_classes: int | None = None,
+) -> torch.Tensor:
+    """Smooth one-hot cls targets on foreground anchors (before TAL quality weights).
+
+    Args:
+        target_scores: (B, A, C) targets from TaskAlignedAssigner.get_scores.
+        fg_mask: (B, A) foreground mask.
+        alpha: Smoothing factor in [0, 1). 0 disables smoothing.
+        mode: ``positive_only`` sets the GT class to ``1 - alpha``, others stay 0;
+            ``uniform`` uses ``1 - alpha`` on GT class and ``alpha / (C - 1)`` elsewhere.
+        num_classes: Number of classes C (inferred from ``target_scores`` if None).
+
+    Returns:
+        Smoothed targets with the same shape as ``target_scores``.
+    """
+    if alpha <= 0.0:
+        return target_scores
+
+    nc = num_classes or target_scores.shape[-1]
+    if nc < 1:
+        return target_scores
+
+    active = fg_mask.bool() & (target_scores.sum(dim=-1) > 0)
+    if not active.any():
+        return target_scores
+
+    pos = target_scores.argmax(dim=-1)
+    one_hot_pos = torch.nn.functional.one_hot(pos, nc).to(dtype=target_scores.dtype)
+
+    if mode == "positive_only":
+        smooth = target_scores * (1.0 - one_hot_pos * alpha)
+    elif mode == "uniform":
+        off = alpha / max(nc - 1, 1)
+        smooth = torch.full_like(target_scores, off)
+        smooth.scatter_(-1, pos.unsqueeze(-1), 1.0 - alpha)
+    else:
+        raise ValueError(f"Unknown cls_label_smoothing_mode: {mode!r}. Use 'positive_only' or 'uniform'.")
+
+    return torch.where(active.unsqueeze(-1), smooth, target_scores)
+
+
 class DFLoss(nn.Module):
     """Criterion class for computing Distribution Focal Loss (DFL)."""
 
@@ -764,6 +810,16 @@ class v8DetectionLoss:
         self.bce = nn.BCEWithLogitsLoss(reduction="none")
 
         self.hyp = h
+        self.cls_label_smoothing = float(getattr(h, "cls_label_smoothing", 0.0) or 0.0)
+        self.cls_label_smoothing_mode = str(getattr(h, "cls_label_smoothing_mode", "uniform"))
+        if self.cls_label_smoothing > 0 and self.cls_label_smoothing_mode not in ("positive_only", "uniform"):
+            raise ValueError(
+                f"cls_label_smoothing_mode must be 'positive_only' or 'uniform', got {self.cls_label_smoothing_mode!r}"
+            )
+        if verbose and self.cls_label_smoothing > 0:
+            LOGGER.info(
+                f"{colorstr('Cls label smoothing')}: alpha={self.cls_label_smoothing}, mode={self.cls_label_smoothing_mode}"
+            )
         self.stride = m.stride
         self.no = sum(self.nc) + m.reg_max * 4
         self.reg_max = m.reg_max
@@ -857,6 +913,18 @@ class v8DetectionLoss:
                 )
 
         disable_dynamo(self.__class__)
+
+    def _prepare_cls_targets(
+        self, target_scores: torch.Tensor, fg_mask: torch.Tensor, num_classes: int
+    ) -> torch.Tensor:
+        """Cls targets after assigner: label smoothing and future robust-cls hooks."""
+        return apply_cls_label_smoothing(
+            target_scores,
+            fg_mask,
+            self.cls_label_smoothing,
+            self.cls_label_smoothing_mode,
+            num_classes,
+        )
 
     def _load_child_parent_map(self, map_path: str, device: torch.device):
         """Load and preprocess the child-parent class mapping for dependency loss.
@@ -1050,6 +1118,7 @@ class v8DetectionLoss:
                 fg_mask=fg_m,
                 num_classes=nc_t,
             )
+            target_scores_task = self._prepare_cls_targets(target_scores_task, fg_m, nc_t)
             target_scores_task = target_scores_task * norm_m
 
             task_cls_loss = self.cls_losses[task_idx](
@@ -1179,7 +1248,7 @@ class v8DetectionLoss:
                 fg_mask=fg_mask,
                 num_classes=self.nc[task_idx],
             )
-
+            target_scores_task = self._prepare_cls_targets(target_scores_task, fg_mask, self.nc[task_idx])
             target_scores_task = target_scores_task * norm_align_metric
 
             task_cls_loss = cls_loss_fn(

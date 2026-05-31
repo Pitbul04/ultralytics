@@ -85,7 +85,6 @@ dependencies = [
     "tensorboard==2.18.0",
     "einops",
     "numba",
-    "imaug @ git+https://github.com/imaug/imaug.git",
     "fastquadtree>=2.0.0",  # spatial index for NMM (non-max merging) with SAHI
     "kernels>=0.11.0",  # Triton-fused Newton-Schulz kernels for Muon optimizer (requires CUDA)
 ]
